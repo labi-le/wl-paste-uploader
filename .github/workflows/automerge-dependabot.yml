@@ -1,21 +1,23 @@
-# Merges Dependabot pull requests and deletes their branches.
+# Merges Dependabot pull requests after dependabot check succeeds.
 #
-# pull_request_target, not pull_request: runs triggered by Dependabot events get
-# a read-only GITHUB_TOKEN, while pull_request_target runs in the base-repository
-# context with the permissions below. workflow_dispatch is the catch-up path: it
-# merges every open Dependabot PR, which is what to run after this file lands or
-# when an earlier run failed for an unrelated reason.
+# workflow_run, not pull_request_target: public repositories block the latter by
+# default since 2026-12-02, while workflow_run still gets a write GITHUB_TOKEN.
 ---
 name: "Dependabot Automerge - Action"
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["dependabot check"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
+
+concurrency:
+  group: dependabot-automerge
+  cancel-in-progress: false
 
 jobs:
   auto-merge:
@@ -23,26 +25,48 @@ jobs:
     runs-on: ubuntu-latest
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event.pull_request.user.login == 'dependabot[bot]'
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     steps:
       - name: Merge the Dependabot PR(s)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          set -euo pipefail
+
           merge() {
+            local pr=$1 sha=$2 attempt
             for attempt in 1 2 3 4 5 6; do
-              if gh pr merge --merge "$1"; then return 0; fi
+              if gh pr merge --merge --match-head-commit "$sha" "$pr"; then
+                return 0
+              fi
               sleep $((attempt * 5))
             done
             return 1
           }
-          if [ -n "$PR_URL" ]; then
-            merge "$PR_URL"
-            exit
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            failed=0
+            while IFS=$'\t' read -r number sha; do
+              [ -n "$number" ] || continue
+              merge "$number" "$sha" || failed=1
+            done < <(gh pr list --app dependabot --state open --limit 100 \
+              --json number,headRefOid | jq -r '.[] | [.number, .headRefOid] | @tsv')
+            exit "$failed"
           fi
-          failed=0
-          for url in $(gh pr list --app dependabot --state open --limit 100 --json url --jq '.[].url'); do
-            merge "$url" || failed=1
-          done
-          exit "$failed"
+
+          number=$(gh pr list --app dependabot --head "$HEAD_BRANCH" --state open \
+            --json number,headRefOid |
+            jq -r --arg sha "$HEAD_SHA" \
+              'map(select(.headRefOid == $sha)) | .[0].number // empty')
+
+          if [ -z "$number" ]; then
+            echo "no open dependabot PR at $HEAD_SHA"
+            exit 0
+          fi
+
+          merge "$number" "$HEAD_SHA"
